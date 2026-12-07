@@ -3,4 +3,4 @@ name=QNFix
 version=v1.2
 versionCode=3
 author=LittleOrange-i
-description=Prevents QNongYun (csii.com.qny) from crashing on rooted devices (Magisk / KernelSU). The app's native protection detects libzygisk.so in /proc/self/maps and aborts (SIGSEGV). service.sh disables Zygisk injection into the app (Magisk: zygisk=0 + denylist; KernelSU: remove app from denylist so ZygiskNext does not inject). The Zygisk .so filters /proc/self/maps as a safe PLT-hook fallback. Only targets csii.com.qny; no libc patching, no system-wide changes.
+description=防止黔农云(csii.com.qny)在已 root 设备(Magisk / KernelSU)上闪退。应用原生保护库检测到 /proc/self/maps 中的 libzygisk.so 后会主动崩溃(SIGSEGV)。service.sh 阻止 Zygisk 注入到应用进程(Magisk: zygisk=0 + denylist; KernelSU: 将应用移出 denylist 使 ZygiskNext 不注入)。Zygisk .so 通过安全的 PLT hook 过滤 /proc/self/maps 作为兜底。仅针对 csii.com.qny，不 patch libc，不改动系统级服务。
