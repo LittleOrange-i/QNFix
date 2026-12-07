@@ -1,7 +1,8 @@
 // QNFix - Zygisk module to hide root/Zygisk traces from QNongYun (csii.com.qny)
-// Self-unhook inline hooks on libc functions: every caller (including
-// libDexHelper.so loaded later) is intercepted; /proc/self/maps reads are
-// filtered so the protection lib does not detect Zygisk/Magisk and crash.
+// SAFETY: only PLT hooks (process-local, no libc code patching) and only
+// target csii.com.qny. No inline hooks, no mprotect on libc, no global state.
+// Filters /proc/self/maps & related reads, scrubs dl_iterate_phdr module
+// names, intercepts __system_property_get and ptrace.
 
 #define _GNU_SOURCE
 #include <jni.h>
@@ -11,10 +12,8 @@
 #include <cstring>
 #include <cstdarg>
 #include <unistd.h>
-#include <fcntl.h>
 #include <dlfcn.h>
 #include <link.h>
-#include <sys/mman.h>
 #include <android/log.h>
 
 #include "zygisk.h"
@@ -66,55 +65,19 @@ static bool contains_forbidden(const char *s) {
     return false;
 }
 
-// ---- target addresses (set to libc function addresses) ----
-static void *t_open = nullptr;
-static void *t_openat = nullptr;
-static void *t___open_2 = nullptr;
-static void *t_access = nullptr;
-static void *t_read = nullptr;
-static void *t_pread64 = nullptr;
-static void *t_close = nullptr;
-static void *t_dl_iterate_phdr = nullptr;
-static void *t___system_property_get = nullptr;
-static void *t_ptrace = nullptr;
-
-// saved original 20 bytes per target, for self-unhook
-struct Slot { void *target; uint32_t saved[5]; bool installed; };
-static Slot g_slots[10];
-static std::mutex g_slot_mtx;
-
-static void write_hook_bytes(void *target, void *newFunc) {
-    uint32_t *p = (uint32_t *)target;
-    p[0] = 0xF94007F0;            // LDR X16, [PC, #8]
-    p[1] = 0xD61F0200;            // BR X16
-    p[2] = 0xD503201F;            // NOP
-    *(uint64_t *)(p + 3) = (uint64_t)(uintptr_t)newFunc;
-    __builtin___clear_cache((char *)p, (char *)p + 20);
-}
-static void install_hook(Slot &s, void *newFunc) {
-    uintptr_t page = (uintptr_t)s.target & ~0xFFFULL;
-    mprotect((void *)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
-    write_hook_bytes(s.target, newFunc);
-    s.installed = true;
-}
-static void uninstall_hook(Slot &s) {
-    uintptr_t page = (uintptr_t)s.target & ~0xFFFULL;
-    mprotect((void *)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
-    memcpy(s.target, s.saved, 20);
-    __builtin___clear_cache((char *)s.target, (char *)s.target + 20);
-    s.installed = false;
-}
-static Slot &get_slot(void *target) {
-    for (auto &s : g_slots) if (s.target == target) return s;
-    return g_slots[0]; // shouldn't happen
-}
-
-// RAII: unhook while calling original, rehook after.
-struct ScopedUnhook {
-    Slot &s; void *nf;
-    ScopedUnhook(Slot &s, void *nf) : s(s), nf(nf) { if (s.installed) uninstall_hook(s); }
-    ~ScopedUnhook() { if (!s.installed) install_hook(s, nf); }
-};
+// saved originals (RTLD_NEXT addresses; PLT hooks call these, no recursion)
+static int (*real_open)(const char *, int, ...) = nullptr;
+static int (*real_openat)(int, const char *, int, ...) = nullptr;
+static int (*real___open_2)(const char *, int) = nullptr;
+static int (*real_access)(const char *, int) = nullptr;
+static ssize_t (*real_read)(int, void *, size_t) = nullptr;
+static ssize_t (*real_pread64)(int, void *, size_t, off_t) = nullptr;
+static int (*real_close)(int) = nullptr;
+typedef int (*dl_iterate_cb)(struct dl_phdr_info *, size_t, void *);
+typedef int (*dl_iterate_fn)(dl_iterate_cb, void *);
+static dl_iterate_fn real_dl_iterate_phdr = nullptr;
+static int (*real___system_property_get)(const char *, char *) = nullptr;
+static long (*real_ptrace)(int, ...) = nullptr;
 
 struct FdFilter { std::string content; size_t pos = 0; };
 static std::unordered_map<int, FdFilter> g_filters;
@@ -150,49 +113,32 @@ static std::string filter_proc(const char *path, const std::string &raw) {
     if (strstr(path, "/proc/self/mountinfo") || strstr(path, "/proc/mounts")) return filter_maps(raw);
     return raw;
 }
-static ssize_t my_read(int fd, void *buf, size_t count);  // fwd
 static void load_filter(int fd, const char *path) {
-    typedef ssize_t (*read_fn)(int, void *, size_t);
-    read_fn rd = (read_fn)t_read;
     char buf[8192]; ssize_t n; std::string raw;
-    Slot &rs = get_slot(t_read);
-    ScopedUnhook su(rs, (void *)my_read);
-    while ((n = rd(fd, buf, sizeof buf)) > 0) raw.append(buf, (size_t)n);
+    while ((n = real_read(fd, buf, sizeof buf)) > 0) raw.append(buf, (size_t)n);
     std::lock_guard<std::mutex> lk(g_mtx);
     g_filters[fd] = { filter_proc(path, raw), 0 };
 }
 
 static int my_open(const char *path, int flags, ...) {
     mode_t mode = 0; va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap);
-    Slot &s = get_slot(t_open);
-    ScopedUnhook su(s, (void *)my_open);
-    typedef int (*fn)(const char *, int, ...);
-    int fd = ((fn)t_open)(path, flags, mode);
+    int fd = real_open ? real_open(path, flags, mode) : -1;
     if (fd >= 0 && is_proc_path(path)) load_filter(fd, path);
     return fd;
 }
 static int my_openat(int dirfd, const char *path, int flags, ...) {
     mode_t mode = 0; va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap);
-    Slot &s = get_slot(t_openat);
-    ScopedUnhook su(s, (void *)my_openat);
-    typedef int (*fn)(int, const char *, int, ...);
-    int fd = ((fn)t_openat)(dirfd, path, flags, mode);
+    int fd = real_openat ? real_openat(dirfd, path, flags, mode) : -1;
     if (fd >= 0 && is_proc_path(path)) load_filter(fd, path);
     return fd;
 }
 static int my___open_2(const char *path, int flags) {
-    Slot &s = get_slot(t___open_2);
-    ScopedUnhook su(s, (void *)my___open_2);
-    typedef int (*fn)(const char *, int);
-    int fd = ((fn)t___open_2)(path, flags);
+    int fd = real___open_2 ? real___open_2(path, flags) : -1;
     if (fd >= 0 && is_proc_path(path)) load_filter(fd, path);
     return fd;
 }
 static int my_access(const char *path, int mode) {
-    Slot &s = get_slot(t_access);
-    ScopedUnhook su(s, (void *)my_access);
-    typedef int (*fn)(const char *, int);
-    return ((fn)t_access)(path, mode);
+    return real_access ? real_access(path, mode) : -1;
 }
 static ssize_t my_read(int fd, void *buf, size_t count) {
     {
@@ -208,10 +154,7 @@ static ssize_t my_read(int fd, void *buf, size_t count) {
             return (ssize_t)copy;
         }
     }
-    Slot &s = get_slot(t_read);
-    ScopedUnhook su(s, (void *)my_read);
-    typedef ssize_t (*fn)(int, void *, size_t);
-    return ((fn)t_read)(fd, buf, count);
+    return real_read ? real_read(fd, buf, count) : -1;
 }
 static ssize_t my_pread64(int fd, void *buf, size_t count, off_t off) {
     std::lock_guard<std::mutex> lk(g_mtx);
@@ -224,21 +167,13 @@ static ssize_t my_pread64(int fd, void *buf, size_t count, off_t off) {
         memcpy(buf, f.content.data() + off, copy);
         return (ssize_t)copy;
     }
-    Slot &s = get_slot(t_pread64);
-    ScopedUnhook su(s, (void *)my_pread64);
-    typedef ssize_t (*fn)(int, void *, size_t, off_t);
-    return ((fn)t_pread64)(fd, buf, count, off);
+    return real_pread64 ? real_pread64(fd, buf, count, off) : -1;
 }
 static int my_close(int fd) {
     { std::lock_guard<std::mutex> lk(g_mtx); g_filters.erase(fd); }
-    Slot &s = get_slot(t_close);
-    ScopedUnhook su(s, (void *)my_close);
-    typedef int (*fn)(int);
-    return ((fn)t_close)(fd);
+    return real_close ? real_close(fd) : -1;
 }
 
-typedef int (*dl_iterate_cb)(struct dl_phdr_info *, size_t, void *);
-typedef int (*dl_iterate_fn)(dl_iterate_cb, void *);
 struct IterCtx { dl_iterate_cb cb; void *data; };
 static const char *NEUTRAL = "libc.so";
 static int wrap_cb(struct dl_phdr_info *info, size_t size, void *data) {
@@ -247,11 +182,8 @@ static int wrap_cb(struct dl_phdr_info *info, size_t size, void *data) {
     return ctx->cb(info, size, ctx->data);
 }
 static int my_dl_iterate_phdr(dl_iterate_cb callback, void *data) {
-    Slot &s = get_slot(t_dl_iterate_phdr);
-    ScopedUnhook su(s, (void *)my_dl_iterate_phdr);
     IterCtx ctx = { callback, data };
-    typedef int (*fn)(dl_iterate_cb, void *);
-    return ((fn)t_dl_iterate_phdr)(wrap_cb, &ctx);
+    return real_dl_iterate_phdr ? real_dl_iterate_phdr(wrap_cb, &ctx) : -1;
 }
 
 static int my___system_property_get(const char *name, char *value) {
@@ -261,25 +193,9 @@ static int my___system_property_get(const char *name, char *value) {
         if (value) value[0] = 0;
         return 0;
     }
-    Slot &s = get_slot(t___system_property_get);
-    ScopedUnhook su(s, (void *)my___system_property_get);
-    typedef int (*fn)(const char *, char *);
-    return ((fn)t___system_property_get)(name, value);
+    return real___system_property_get ? real___system_property_get(name, value) : 0;
 }
-static long my_ptrace(int request, ...) {
-    return 0;
-}
-
-static void hook_one(void *target, void *newFunc) {
-    if (!target) { LOGI("null target"); return; }
-    Slot &s = get_slot(target);
-    if (!s.installed) {
-        memcpy(s.saved, target, 20);
-        s.target = target;
-        install_hook(s, newFunc);
-        LOGI("hooked %p -> %p", target, newFunc);
-    }
-}
+static long my_ptrace(int request, ...) { return 0; }
 
 class QNFixModule : public zygisk::ModuleBase {
 public:
@@ -287,32 +203,35 @@ public:
     JNIEnv *env = nullptr;
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         this->api = api; this->env = env;
-        t_open = dlsym(RTLD_NEXT, "open");
-        t_openat = dlsym(RTLD_NEXT, "openat");
-        t___open_2 = dlsym(RTLD_NEXT, "__open_2");
-        t_access = dlsym(RTLD_NEXT, "access");
-        t_read = dlsym(RTLD_NEXT, "read");
-        t_pread64 = dlsym(RTLD_NEXT, "pread64");
-        t_close = dlsym(RTLD_NEXT, "close");
-        t_dl_iterate_phdr = dlsym(RTLD_NEXT, "dl_iterate_phdr");
-        t___system_property_get = dlsym(RTLD_NEXT, "__system_property_get");
-        t_ptrace = dlsym(RTLD_NEXT, "ptrace");
+        real_open = reinterpret_cast<decltype(real_open)>(dlsym(RTLD_NEXT, "open"));
+        real_openat = reinterpret_cast<decltype(real_openat)>(dlsym(RTLD_NEXT, "openat"));
+        real___open_2 = reinterpret_cast<decltype(real___open_2)>(dlsym(RTLD_NEXT, "__open_2"));
+        real_access = reinterpret_cast<decltype(real_access)>(dlsym(RTLD_NEXT, "access"));
+        real_read = reinterpret_cast<decltype(real_read)>(dlsym(RTLD_NEXT, "read"));
+        real_pread64 = reinterpret_cast<decltype(real_pread64)>(dlsym(RTLD_NEXT, "pread64"));
+        real_close = reinterpret_cast<decltype(real_close)>(dlsym(RTLD_NEXT, "close"));
+        real_dl_iterate_phdr = (dl_iterate_fn)dlsym(RTLD_NEXT, "dl_iterate_phdr");
+        real___system_property_get = reinterpret_cast<decltype(real___system_property_get)>(dlsym(RTLD_NEXT, "__system_property_get"));
+        real_ptrace = reinterpret_cast<decltype(real_ptrace)>(dlsym(RTLD_NEXT, "ptrace"));
         LOGI("onLoad");
     }
     void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
         const char *pkg = args->nice_name ? env->GetStringUTFChars(args->nice_name, nullptr) : nullptr;
         if (pkg && strstr(pkg, "csii.com.qny")) {
             LOGI("target=%s", pkg);
-            hook_one(t_open, (void *)my_open);
-            hook_one(t_openat, (void *)my_openat);
-            hook_one(t___open_2, (void *)my___open_2);
-            hook_one(t_access, (void *)my_access);
-            hook_one(t_read, (void *)my_read);
-            hook_one(t_pread64, (void *)my_pread64);
-            hook_one(t_close, (void *)my_close);
-            hook_one(t_dl_iterate_phdr, (void *)my_dl_iterate_phdr);
-            hook_one(t___system_property_get, (void *)my___system_property_get);
-            hook_one(t_ptrace, (void *)my_ptrace);
+            // SAFE PLT hooks only (process-local, no libc patching)
+            api->pltHookRegister(".*", "open", (void *)my_open, (void **)&real_open);
+            api->pltHookRegister(".*", "openat", (void *)my_openat, (void **)&real_openat);
+            api->pltHookRegister(".*", "__open_2", (void *)my___open_2, (void **)&real___open_2);
+            api->pltHookRegister(".*", "access", (void *)my_access, (void **)&real_access);
+            api->pltHookRegister(".*", "read", (void *)my_read, (void **)&real_read);
+            api->pltHookRegister(".*", "pread64", (void *)my_pread64, (void **)&real_pread64);
+            api->pltHookRegister(".*", "close", (void *)my_close, (void **)&real_close);
+            api->pltHookRegister(".*", "dl_iterate_phdr", (void *)my_dl_iterate_phdr, (void **)&real_dl_iterate_phdr);
+            api->pltHookRegister(".*", "__system_property_get", (void *)my___system_property_get, (void **)&real___system_property_get);
+            api->pltHookRegister(".*", "ptrace", (void *)my_ptrace, (void **)&real_ptrace);
+            api->pltHookCommit();
+            LOGI("hooks installed");
         }
         if (pkg) env->ReleaseStringUTFChars(args->nice_name, pkg);
     }
