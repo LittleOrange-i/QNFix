@@ -1,0 +1,6 @@
+# 大文件二进制产物（APK/zip/截图/编译产物）
+*.apk
+*.zip
+*.png
+*.so
+stage/
